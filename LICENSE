@@ -23,7 +23,7 @@ SOFTWARE.
 ---
 
 NOTE: This license covers only the project's own source code (the `Core/`,
-`MDK-ARM/` directories and documentation files). Third-party components under
+`MDK-ARM/`, `Common/`, `tests/` directories and documentation files). Third-party components under
 the `Drivers/` directory remain under their original licenses:
 - STMicroelectronics STM32F1 HAL Driver: BSD 3-Clause
 - ARM CMSIS: Apache License 2.0

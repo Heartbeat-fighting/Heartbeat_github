@@ -25,6 +25,7 @@
 #include "msp_protocol.h"
 #include "gesture_mapper.h"
 #include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -49,7 +50,7 @@ UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-// huart2宸茬敱CubeMX鐢熸垚锛屼笉闇€瑕侀噸澶嶅０鏄?
+
 
 /* USER CODE END PV */
 
@@ -101,58 +102,62 @@ int main(void)
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-NRF24L01_Receiver_Init(&hspi1);
-if (NRF24L01_Receiver_Check()) {
-    HAL_UART_Transmit(&huart1, (uint8_t*)"nRF24L01+ OK\r\n", 14, 100);
-} else {
-    HAL_UART_Transmit(&huart1, (uint8_t*)"nRF24L01+ FAIL!\r\n", 17, 100);
-}
-NRF24L01_Receiver_DumpRegs(&huart1);   // 打印关键寄存器，便于排查通信问题
-MSP_Init(&huart2);
-GestureMapper_Init();
-HAL_UART_Transmit(&huart1, (uint8_t*)"System Ready\r\n", 14, 100);
+  GestureMapper_Init();
+  bool radio_ok = NRF24L01_Receiver_Init(&hspi1);
+  NRF_DumpRegs(&huart1);
 
-NRF_DataPacket rx_packet = {0};
-uint16_t rc_channels[RC_CHANNEL_COUNT];
-uint32_t last_send_time = 0;
-uint32_t last_debug_time = 0;
-uint32_t rx_count = 0;
-
-
-
+  uint16_t channels[RC_CHANNEL_COUNT];
+  uint8_t frame[MSP_RC_FRAME_SIZE];
+  uint32_t last_send = HAL_GetTick() - RC_PERIOD_MS;
+  uint32_t last_log = HAL_GetTick();
+  unsigned long rx = 0, accepted = 0, probes = 0, spi_errors = 0, uart_errors = 0;
+  uint32_t last_seq = 0;
   /* USER CODE END 2 */
 
-  /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-
-if (NRF24L01_Receiver_Available()) {
-    if (NRF24L01_Receiver_Read(&rx_packet)) {
-        rx_count++;
-        GestureMapper_Update(&rx_packet);
-        if (HAL_GetTick() - last_debug_time >= 1000) {
-            char buf[100];
-            int len = sprintf(buf, "RX#%lu Gesture:%d Roll:%.1f Pitch:%.1f\r\n",
-                            rx_count, rx_packet.gesture,
-                            rx_packet.roll, rx_packet.pitch);
-            HAL_UART_Transmit(&huart1, (uint8_t*)buf, len, 100);
-            last_debug_time = HAL_GetTick();
-        }
+    // 硬件 FIFO 最多缓存 3 包。逐包处理，防止跳过队列中的急停。
+    for (int i = 0; radio_ok && i < 3; ++i) {
+      NRF_DataPacket packet;
+      RxResult result = NRF24L01_Receiver_Read(&packet);
+      if (result == RX_EMPTY) break;
+      if (result == RX_SPI_ERROR) {
+        ++spi_errors;
+        break;
+      }
+      ++rx;
+      if (GestureMapper_Update(&packet, HAL_GetTick())) {
+        ++accepted;
+        last_seq = packet.seq;
+        if (packet.gesture == GESTURE_PROBE) ++probes;
+      }
     }
-} else if (HAL_GetTick() - last_debug_time >= 1000) {
-    // 1秒无数据时打印一次，用于判断无线链路是否中断
-    char buf[64];
-    int len = sprintf(buf, "No signal. RX#%lu\r\n", rx_count);
-    HAL_UART_Transmit(&huart1, (uint8_t*)buf, len, 100);
-    last_debug_time = HAL_GetTick();
-}
-if (HAL_GetTick() - last_send_time >= 20) {
-    GestureMapper_GetRCChannels(rc_channels);
-    MSP_SendRawRC(rc_channels);
-    last_send_time = HAL_GetTick();
-}
-HAL_Delay(1);
+
+    uint32_t now = HAL_GetTick();
+    if (now - last_send >= RC_PERIOD_MS) {
+      last_send = now;
+      GestureMapper_GetRCChannels(channels, now);
+      MSP_BuildRawRC(channels, frame);
+      if (HAL_UART_Transmit(&huart2, frame, sizeof frame, 10) != HAL_OK) ++uart_errors;
+    }
+
+    if (now - last_log >= 1000) {
+      last_log = now;
+      char buf[172];
+      const char *link = !radio_ok ? "init_error" : GestureMapper_LinkOK(now) ? "ok" : "lost";
+      snprintf(buf, sizeof buf,
+               "RX link=%s rx=%lu valid=%lu probe=%lu seq=%lu spi=%lu uart=%lu state=%u T=%u AUX1=%u\r\n",
+               link, rx, accepted, probes, (unsigned long)last_seq, spi_errors, uart_errors,
+               (unsigned)GestureMapper_State(), channels[RC_THROTTLE], channels[RC_AUX1]);
+      HAL_UART_Transmit(&huart1, (uint8_t *)buf, (uint16_t)strlen(buf), 20);
+      if (!radio_ok) {
+        radio_ok = NRF24L01_Receiver_Init(&hspi1);
+        NRF_DumpRegs(&huart1);
+      }
+    }
+    HAL_Delay(1);
+    /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
   }

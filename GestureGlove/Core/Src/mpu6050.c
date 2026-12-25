@@ -1,90 +1,98 @@
 #include "mpu6050.h"
 #include <math.h>
 
-// 互补滤波系数（0.98表示98%信任陀螺仪，2%信任加速度计）
-#define ALPHA 0.98f
+#define RAD_TO_DEG 57.2957795f
+#define FILTER_TAU_S 0.49f
+#define CAL_SAMPLES 64
 
-// 写寄存器
-static void MPU6050_WriteReg(I2C_HandleTypeDef *hi2c, uint8_t reg, uint8_t val)
+static float bias_x, bias_y, bias_z;
+
+static bool read_regs(I2C_HandleTypeDef *bus, uint8_t reg, uint8_t *buf, uint16_t len)
 {
-    uint8_t buf[2] = {reg, val};
-    HAL_I2C_Master_Transmit(hi2c, MPU6050_ADDR, buf, 2, 100);
+    return HAL_I2C_Mem_Read(bus, MPU6050_ADDR, reg, I2C_MEMADD_SIZE_8BIT,
+                            buf, len, 20) == HAL_OK;
 }
 
-// 读多个寄存器
-static void MPU6050_ReadRegs(I2C_HandleTypeDef *hi2c, uint8_t reg, uint8_t *buf, uint8_t len)
+static bool write_reg(I2C_HandleTypeDef *bus, uint8_t reg, uint8_t value)
 {
-    HAL_I2C_Master_Transmit(hi2c, MPU6050_ADDR, &reg, 1, 100);
-    HAL_I2C_Master_Receive(hi2c, MPU6050_ADDR, buf, len, 100);
+    return HAL_I2C_Mem_Write(bus, MPU6050_ADDR, reg, I2C_MEMADD_SIZE_8BIT,
+                             &value, 1, 20) == HAL_OK;
 }
 
-// 初始化MPU6050
-uint8_t MPU6050_Init(I2C_HandleTypeDef *hi2c)
+bool MPU6050_Init(I2C_HandleTypeDef *bus)
 {
-    uint8_t who_am_i = 0;
-
-    // 检查设备ID
-    MPU6050_ReadRegs(hi2c, MPU6050_REG_WHO_AM_I, &who_am_i, 1);
-    if (who_am_i != 0x68) return 0;  // 初始化失败
-
-    // 唤醒设备（清除睡眠位）
-    MPU6050_WriteReg(hi2c, MPU6050_REG_PWR_MGMT_1, 0x00);
+    uint8_t id;
+    if (!read_regs(bus, MPU6050_REG_WHO_AM_I, &id, 1) || id != 0x68) return false;
+    if (!write_reg(bus, MPU6050_REG_PWR_MGMT_1, 0)) return false;
     HAL_Delay(100);
 
-    // 采样率 = 1kHz / (1 + 9) = 100Hz
-    MPU6050_WriteReg(hi2c, MPU6050_REG_SMPLRT_DIV, 0x09);
-
-    // 低通滤波器，截止频率约44Hz
-    MPU6050_WriteReg(hi2c, MPU6050_REG_CONFIG, 0x03);
-
-    // 陀螺仪量程 ±250°/s
-    MPU6050_WriteReg(hi2c, MPU6050_REG_GYRO_CONFIG, GYRO_RANGE_250);
-
-    // 加速度计量程 ±2g
-    MPU6050_WriteReg(hi2c, MPU6050_REG_ACCEL_CONFIG, ACCEL_RANGE_2G);
-
-    return 1;  // 初始化成功
+    // DLPF 开启后按 1 kHz / (9 + 1) 配置采样率。主循环实际周期另测。
+    return write_reg(bus, MPU6050_REG_CONFIG, 0x03)
+        && write_reg(bus, MPU6050_REG_SMPLRT_DIV, 9)
+        && write_reg(bus, MPU6050_REG_GYRO_CONFIG, GYRO_RANGE_250)
+        && write_reg(bus, MPU6050_REG_ACCEL_CONFIG, ACCEL_RANGE_2G);
 }
 
-// 读取加速度和陀螺仪原始数据并转换
-void MPU6050_ReadAll(I2C_HandleTypeDef *hi2c, MPU6050_Data *data)
+static int16_t read_be16(const uint8_t *p)
 {
-    uint8_t buf[14];
-    int16_t raw_ax, raw_ay, raw_az;
-    int16_t raw_gx, raw_gy, raw_gz;
-
-    // 一次读取14字节（加速度6字节 + 温度2字节 + 陀螺仪6字节）
-    MPU6050_ReadRegs(hi2c, MPU6050_REG_ACCEL_XOUT_H, buf, 14);
-
-    raw_ax = (int16_t)(buf[0]  << 8 | buf[1]);
-    raw_ay = (int16_t)(buf[2]  << 8 | buf[3]);
-    raw_az = (int16_t)(buf[4]  << 8 | buf[5]);
-    // buf[6]和buf[7]是温度，跳过
-    raw_gx = (int16_t)(buf[8]  << 8 | buf[9]);
-    raw_gy = (int16_t)(buf[10] << 8 | buf[11]);
-    raw_gz = (int16_t)(buf[12] << 8 | buf[13]);
-
-    // 转换为物理量
-    // ±2g量程：灵敏度16384 LSB/g
-    data->ax = raw_ax / 16384.0f;
-    data->ay = raw_ay / 16384.0f;
-    data->az = raw_az / 16384.0f;
-
-    // ±250°/s量程：灵敏度131 LSB/°/s
-    data->gx = raw_gx / 131.0f;
-    data->gy = raw_gy / 131.0f;
-    data->gz = raw_gz / 131.0f;
+    return (int16_t)((p[0] << 8) | p[1]);
 }
 
-// 互补滤波计算姿态角（roll和pitch）
-void MPU6050_CalcAttitude(MPU6050_Data *data, float dt)
+bool MPU6050_ReadAll(I2C_HandleTypeDef *bus, MPU6050_Data *d)
 {
-    // 用加速度计计算角度
-    float accel_roll  = atan2f(data->ay, data->az) * 180.0f / M_PI;
-    float accel_pitch = atan2f(-data->ax,
-                         sqrtf(data->ay * data->ay + data->az * data->az)) * 180.0f / M_PI;
+    uint8_t raw[14];
+    if (!read_regs(bus, MPU6050_REG_ACCEL_XOUT_H, raw, sizeof raw)) return false;
+    // 包含温度在内的 14 字节全 0 或全 1 时，不能当作一次下压。
+    if (raw[0] == 0 || raw[0] == 0xFF) {
+        unsigned i = 1;
+        while (i < sizeof raw && raw[i] == raw[0]) ++i;
+        if (i == sizeof raw) return false;
+    }
 
-    // 互补滤波：融合陀螺仪积分和加速度计
-    data->roll  = ALPHA * (data->roll  + data->gx * dt) + (1.0f - ALPHA) * accel_roll;
-    data->pitch = ALPHA * (data->pitch + data->gy * dt) + (1.0f - ALPHA) * accel_pitch;
+    // 中间两个字节是温度。保留 roll 和 pitch 供下一次滤波使用。
+    d->ax = read_be16(raw) / 16384.0f;
+    d->ay = read_be16(raw + 2) / 16384.0f;
+    d->az = read_be16(raw + 4) / 16384.0f;
+    d->gx = read_be16(raw + 8) / 131.0f - bias_x;
+    d->gy = read_be16(raw + 10) / 131.0f - bias_y;
+    d->gz = read_be16(raw + 12) / 131.0f - bias_z;
+    return true;
+}
+
+bool MPU6050_Calibrate(I2C_HandleTypeDef *bus, MPU6050_Data *d)
+{
+    float sx = 0, sy = 0, sz = 0;
+    bias_x = bias_y = bias_z = 0;
+    for (int i = 0; i < CAL_SAMPLES; ++i) {
+        HAL_Delay(10);
+        if (!MPU6050_ReadAll(bus, d)) return false;
+        // 手套平放、Z 轴朝上。运动中不更新陀螺仪零偏。
+        if (fabsf(d->ax) > 0.15f || fabsf(d->ay) > 0.15f || fabsf(d->az - 1) > 0.15f
+            || fabsf(d->gx) > 10 || fabsf(d->gy) > 10 || fabsf(d->gz) > 10) return false;
+        sx += d->gx;
+        sy += d->gy;
+        sz += d->gz;
+    }
+    bias_x = sx / CAL_SAMPLES;
+    bias_y = sy / CAL_SAMPLES;
+    bias_z = sz / CAL_SAMPLES;
+    d->roll = atan2f(d->ay, d->az) * RAD_TO_DEG;
+    d->pitch = atan2f(-d->ax, sqrtf(d->ay * d->ay + d->az * d->az)) * RAD_TO_DEG;
+    return true;
+}
+
+void MPU6050_CalcAttitude(MPU6050_Data *d, float dt)
+{
+    d->roll += d->gx * dt;
+    d->pitch += d->gy * dt;
+
+    // 上抬和下压时，加速度方向未必代表重力方向。
+    float norm2 = d->ax * d->ax + d->ay * d->ay + d->az * d->az;
+    if (norm2 < 0.85f * 0.85f || norm2 > 1.15f * 1.15f) return;
+
+    float roll_acc = atan2f(d->ay, d->az) * RAD_TO_DEG;
+    float pitch_acc = atan2f(-d->ax, sqrtf(d->ay * d->ay + d->az * d->az)) * RAD_TO_DEG;
+    float k = dt / (FILTER_TAU_S + dt);
+    d->roll += k * (roll_acc - d->roll);
+    d->pitch += k * (pitch_acc - d->pitch);
 }

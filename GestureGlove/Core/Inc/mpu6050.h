@@ -1,6 +1,7 @@
-#ifndef __MPU6050_H
-#define __MPU6050_H
+#ifndef MPU6050_H
+#define MPU6050_H
 
+#include <stdbool.h>
 #include "stm32f1xx_hal.h"
 
 // MPU6050 I2C地址（AD0接GND时为0x68）
@@ -27,9 +28,9 @@ typedef struct {
     float roll, pitch;  // 姿态角 (°)
 } MPU6050_Data;
 
-// 函数声明
-uint8_t MPU6050_Init(I2C_HandleTypeDef *hi2c);
-void MPU6050_ReadAll(I2C_HandleTypeDef *hi2c, MPU6050_Data *data);
+bool MPU6050_Init(I2C_HandleTypeDef *hi2c);
+bool MPU6050_Calibrate(I2C_HandleTypeDef *hi2c, MPU6050_Data *data);
+bool MPU6050_ReadAll(I2C_HandleTypeDef *hi2c, MPU6050_Data *data);
 void MPU6050_CalcAttitude(MPU6050_Data *data, float dt);
 
 #endif
